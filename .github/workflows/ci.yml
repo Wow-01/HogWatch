@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build HogWatch (x64)
+        shell: pwsh
+        run: .\build.ps1 -OutDir .\out
+
+      - name: Run headless self-test
+        shell: pwsh
+        run: |
+          $outFile = Join-Path $PWD "out\selftest.txt"
+          $p = Start-Process -FilePath ".\out\HogWatch.exe" -ArgumentList "--self-test `"$outFile`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Self-test exited with $($p.ExitCode)" }
+          $content = Get-Content $outFile -Encoding UTF8 -Raw
+          Write-Output $content
+          if ($content -cnotmatch "(?m)^HOGWATCH_SELF_TEST_OK\r?$") { throw "Self-test marker missing" }
+          Remove-Item $outFile -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HogWatch-win-x64
+          path: out/HogWatch.exe
+          if-no-files-found: error

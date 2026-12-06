@@ -1,0 +1,19 @@
+# Build outputs (publish binaries via GitHub Releases, not Git tree)
+*.exe
+*.pdb
+*.zip
+out/
+dist/
+bin/
+obj/
+SHA256SUMS.txt
+
+# Local user runtime configuration & temporary files
+settings.ini
+*.log
+*.tmp
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
