@@ -1,6 +1,8 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 [assembly: AssemblyTitle("HogWatch")]
 [assembly: AssemblyDescription("Lightweight Windows 11 taskbar RAM & Commit (OOM) monitor with grouped top-process controls and switchable skins.")]
 [assembly: AssemblyConfiguration("")]

@@ -2,7 +2,7 @@
 
 ## Permissions and local data
 
-- HogWatch runs with the invoking user's permissions (`asInvoker`). The application has no telemetry, update client or network endpoints.
+- HogWatch runs with the invoking user's permissions (`asInvoker`). The application has no telemetry, update client or network endpoints. Its Win32 imports are resolved from the Windows system directory.
 - The process list displays executable names and can show window titles after expansion. Desktop alerts show memory figures by default. The settings dialog lets users opt in to process names in notifications. The CI self-test report contains pass/fail results.
 - Ending a process requires confirmation. HogWatch verifies the confirmed PID, creation time and executable path on the handle used for termination. It rejects protected processes and processes outside the current user session. Group termination is available only for verified instances of a single executable image.
 - Deep Clean requests UAC as needed for a one-shot helper. The helper sends its status back through its process exit code. It accepts no output path and creates no result file. Background working-set trimming is limited to the same user and interactive session. The helper also attempts system file-cache and standby-list operations.
