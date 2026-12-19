@@ -16,6 +16,28 @@ namespace HogWatch
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_LAYERED = 0x00080000;
         public const uint GW_HWNDPREV = 3;
+        public const uint GA_ROOT = 2;
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetShellWindow();
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool ScreenToClient(IntPtr hwnd, ref POINT point);
+
+        internal static bool IsShellTaskbar(IntPtr tray)
+        {
+            uint shellPid, trayPid;
+            return tray != IntPtr.Zero && GetWindowClassName(tray) == "Shell_TrayWnd" &&
+                GetWindowThreadProcessId(GetShellWindow(), out shellPid) != 0 &&
+                GetWindowThreadProcessId(tray, out trayPid) != 0 && shellPid == trayPid;
+        }
         public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
         public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
@@ -44,6 +66,7 @@ namespace HogWatch
 
         public const int WM_MOUSEACTIVATE = 0x0021;
         public const int MA_NOACTIVATE = 3;
+        public const int SW_SHOWNOACTIVATE = 4;
 
         public const byte AC_SRC_OVER = 0x00;
         public const byte AC_SRC_ALPHA = 0x01;
@@ -265,9 +288,10 @@ namespace HogWatch
             IntPtr token = IntPtr.Zero;
             try
             {
-                if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token))
+                using (Process current = Process.GetCurrentProcess())
                 {
-                    return false;
+                    if (!OpenProcessToken(current.Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token))
+                        return false;
                 }
 
                 LUID luid;
@@ -317,6 +341,22 @@ namespace HogWatch
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int command);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();

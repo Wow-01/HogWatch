@@ -2,7 +2,19 @@
 
 All notable changes to **HogWatch** will be documented in this file.
 
-## [1.0.0] - Unreleased
+## [1.1.2] - Unreleased
+
+- Host the RAM indicator in a HogWatch child window on the Windows taskbar so Quick Settings does not cover it.
+- Recreate the control when Explorer restarts and fall back to an independent overlay if the shell cannot host it.
+
+## [1.1.0] - Unreleased
+
+- Restore the taskbar widget after foreground and stacking changes. Use the visible client area for fullscreen detection.
+- Show all readable process groups in a taller, keyboard-scrollable flyout. Sample in the background and fetch titles only for the expanded group.
+- Filter working sets by recent CPU use and size. Gentle Clean handles up to eight processes. Both modes recheck process identity before trimming.
+- Keep the detail panel reusable after Alt+F4 and guard against stale row clicks during scrolling or refresh.
+
+## [1.0.0]
 
 ### Added
 - Native zero-dependency Windows 11 taskbar RAM & Commit (OOM) monitor (`HogWatch.exe`, x64).

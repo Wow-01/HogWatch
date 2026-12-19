@@ -64,7 +64,7 @@ namespace HogWatch
         public static string CacheFmt { get { return IsEn ? "Cache {0:0.0}G" : "缓存 {0:0.0}G"; } }
         public static string TrendTitle { get { return IsEn ? "60s Telemetry" : "近期内存走势"; } }
         public static string TrendLegendFmt { get { return IsEn ? "— RAM · -- Commit · CPU {0:0}%" : "— 物理 · -- 提交 · CPU {0:0}%"; } }
-        public static string TopHogsTitle { get { return IsEn ? "Top Memory Hogs (Click to expand)" : "Top 内存大户（点击展开 PID）"; } }
+        public static string TopHogsTitle { get { return IsEn ? "{0} groups · Click to expand" : "{0} 个进程组 · 点击展开 PID"; } }
         public static string SortCommit { get { return IsEn ? "Commit ▾" : "按提交 ▾"; } }
         public static string SortPhysical { get { return IsEn ? "Physical ▾" : "按物理 ▾"; } }
         public static string BtnTrim { get { return IsEn ? "Gentle Clean" : "温和释放内存"; } }
@@ -82,7 +82,7 @@ namespace HogWatch
         public static string SwissCommitRedline { get { return IsEn ? "COMMIT REDLINE" : "COMMIT 红线"; } }
         public static string SwissTelemetry { get { return IsEn ? "TELEMETRY 60S" : "60秒 走势遥测"; } }
         public static string SwissProcMetaFmt { get { return IsEn ? "CPU {0:0}% · PROC {1}" : "CPU {0:0}% · {1} 进程"; } }
-        public static string SwissTopGroups { get { return IsEn ? "TOP GROUPS [CLICK +]" : "TOP 进程组 [点击 + 展开]"; } }
+        public static string SwissTopGroups { get { return IsEn ? "{0} GROUPS [CLICK +]" : "{0} 个进程组 [点击 + 展开]"; } }
         public static string LangToggleLabel { get { return IsEn ? "中" : "EN"; } }
         public static string TipLangToggle { get { return IsEn ? "Switch to 简体中文" : "切换为 English"; } }
         public static string FooterMetaFmt { get { return IsEn ? "Cache {0:0.0} GB · {1} procs" : "缓存 {0:0.0} GB · {1} 进程"; } }
@@ -98,8 +98,8 @@ namespace HogWatch
         public static string TipSettings { get { return IsEn ? "Settings" : "详细设置"; } }
         public static string TipClose { get { return IsEn ? "Close (Esc)" : "收起面板 (Esc)"; } }
         public static string TipSort { get { return IsEn ? "Toggle sort: Commit vs Physical RAM" : "切换排序：按已提交(Commit) / 按物理内存"; } }
-        public static string TipTrim { get { return IsEn ? "Gently trim background working sets (protects foreground app & audio; no Admin)" : "温和整理后台进程工作集（保护当前前台应用与桌面音频，免管理员权限）"; } }
-        public static string TipDeepTrim { get { return IsEn ? "Deep clean background working sets, file cache & standby list (protects foreground app & audio, no forced flush; Admin UAC)" : "深度清理后台工作集、系统文件缓存与备用列表（保护当前前台应用与音频，不强制刷盘；需管理员 UAC）"; } }
+        public static string TipTrim { get { return IsEn ? "Trim up to 8 quiet background processes (64 MB or more, no admin)" : "整理最多 8 个低活动后台进程（工作集至少 64 MB，免管理员权限）"; } }
+        public static string TipDeepTrim { get { return IsEn ? "Trim larger background processes (16 MB or more) and clear file cache and standby list (UAC)" : "整理后台进程（工作集至少 16 MB），尝试清理文件缓存和待机列表（需管理员 UAC）"; } }
         public static string TipMovePill { get { return IsEn ? "Unlock direct dragging & nudging of the taskbar icon" : "解锁任务栏缩略图标位置调整（支持直接左键拖动或微调）"; } }
         public static string TipRowExpand { get { return IsEn ? "Click to expand / collapse child PIDs" : "点击展开 / 收起该应用的子进程 PID 明细"; } }
         public static string TipKill { get { return IsEn ? "End process (with confirmation)" : "结束进程（将弹出二次确认）"; } }
@@ -111,15 +111,17 @@ namespace HogWatch
         public static string MsgRefreshed { get { return IsEn ? "Metrics refreshed" : "已刷新内存与进程"; } }
         public static string MsgProtected { get { return IsEn ? "Process is protected or outside your session." : "该进程受保护或不属于当前用户会话。"; } }
         public static string MsgTargetUnavailable { get { return IsEn ? "The confirmed process is unavailable." : "已确认的进程已退出、已变化或无法访问。"; } }
+        public static string BtnCleaning { get { return IsEn ? "Cleaning…" : "正在清理…"; } }
+        public static string MsgNoneTrimmed { get { return IsEn ? "No working sets trimmed. Available RAM {0}." : "本次未修剪工作集。可用内存变化 {0}。"; } }
         public static string MsgGentleCleaning { get { return IsEn ? "Trimming background working sets…" : "正在整理后台进程的工作集…"; } }
         public static string MsgTrimmedFmt { get { return IsEn ? "Trimmed {0} processes. Available RAM change: {1}." : "已整理 {0} 个进程。可用物理内存变化 {1}。"; } }
         public static string MsgDeepCleaning { get { return IsEn ? "Deep clean in progress. Approve UAC if prompted." : "正在深度释放内存。如出现 UAC 提示，请确认。"; } }
         public static string MsgDeepCleanWaiting { get { return IsEn ? "Deep clean is still running after 30 seconds." : "深度释放已用时 30 秒，仍在运行。"; } }
-        public static string MsgDeepCleanResultFmt { get { return IsEn ? "Trimmed {0}. RAM Δ {1}. File cache {2}, standby {3}." : "已整理 {0} 个进程。可用内存变化 {1}。文件缓存{2}，待机列表{3}。"; } }
+        public static string MsgDeepCleanResultFmt { get { return IsEn ? "Trimmed {0} · RAM {1} · Cache {2} · Standby {3}" : "整理 {0} 个 · 可用内存 {1} · 缓存{2} · 待机{3}"; } }
         public static string MsgDeepCleanCancelled { get { return IsEn ? "UAC cancelled. Deep clean skipped." : "已取消管理员授权，深度释放未执行。"; } }
         public static string MsgCleanFailed { get { return IsEn ? "Memory clean did not return a valid result." : "内存清理未返回有效结果。"; } }
-        public static string StatusSucceeded { get { return IsEn ? "cleared" : "已清理"; } }
-        public static string StatusUnavailable { get { return IsEn ? "unavailable" : "未清理"; } }
+        public static string StatusSucceeded { get { return IsEn ? "OK" : "成功"; } }
+        public static string StatusUnavailable { get { return IsEn ? "N/A" : "未清理"; } }
         public static string ValueUnavailable { get { return IsEn ? "unavailable" : "不可用"; } }
         public static string MsgSettingsSaveFailed { get { return IsEn ? "Could not save settings.ini." : "无法保存 settings.ini。"; } }
         public static string MsgAutoStartFailed { get { return IsEn ? "Could not change the sign-in setting." : "无法修改开机自启设置。"; } }
@@ -190,7 +192,7 @@ namespace HogWatch
         public static string SetCooldown { get { return IsEn ? "Alert Cooldown (sec):" : "预警通知冷却 (秒)："; } }
         public static string SetRefresh { get { return IsEn ? "Refresh Interval (ms):" : "采样刷新间隔 (毫秒)："; } }
         public static string SetCommitOverride { get { return IsEn ? "Switch taskbar label to red CMT xx% on Commit alert" : "Commit 高危时任务栏自动切红字警示 (CMT xx%)"; } }
-        public static string SetEnableAlerts { get { return IsEn ? "Enable high-memory OOM desktop notifications" : "启用高水位 OOM 桌面气泡预警（附 Top 3 进程）"; } }
+        public static string SetEnableAlerts { get { return IsEn ? "Enable high-memory OOM desktop notifications" : "启用高水位 OOM 桌面气泡预警"; } }
         public static string SetAutoStart { get { return IsEn ? "Launch HogWatch on Windows startup" : "开机自动启动 HogWatch"; } }
         public static string BtnSave { get { return IsEn ? "Save & Apply" : "保存并应用"; } }
         public static string BtnCancel { get { return IsEn ? "Cancel" : "取消"; } }

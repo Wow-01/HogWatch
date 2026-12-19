@@ -19,11 +19,23 @@ namespace HogWatch
         private string _statusMessage = string.Empty;
         private DateTime _statusMessageUntil = DateTime.MinValue;
 
+        private bool _cleaning;
+        private bool _deepCleaning;
+
+        internal void SetCleaning(bool running, bool deep)
+        {
+            _cleaning = running;
+            _deepCleaning = deep;
+            Invalidate();
+        }
+
         private bool _isPinned;
         private bool _isAdjustingPosition;
         private bool _suppressDeactivate;
         private int _scrollOffset;
         private int _maxScroll;
+        private int _listPageStep;
+        private bool _listChangedSinceMouseDown;
 
         private Rectangle _btnLangRect;
         private Rectangle _btnSkinRect;
@@ -52,6 +64,8 @@ namespace HogWatch
 
         public event Action OpenSettingsRequested;
         public event Action ManualRefreshRequested;
+        internal event Action ExpansionChanged;
+        internal string ExpandedGroup { get { return _expandedGroupName; } }
         public event Action CycleSkinRequested;
         public event Action ToggleLanguageRequested;
         public event Action GentleCleanRequested;
@@ -137,6 +151,8 @@ namespace HogWatch
             _history = history ?? new List<MemorySnapshot>();
             if (groups != null)
             {
+                _rowHits.Clear();
+                if (MouseButtons == MouseButtons.Left) _listChangedSinceMouseDown = true;
                 _groups = groups;
             }
             Invalidate();
@@ -151,8 +167,8 @@ namespace HogWatch
         {
             RefreshAppearance();
             PositionAtAnchor(anchorScreenBounds, dpiScale);
-            _scrollOffset = 0;
-            _lastHoverKey = string.Empty;
+            ResetScrollToTop();
+            _listChangedSinceMouseDown = false;
             Show();
             Activate();
             Invalidate();
@@ -170,7 +186,7 @@ namespace HogWatch
             int insetX = Math.Min(margin, Math.Max(0, (workingArea.Width - 1) / 2));
             int insetY = Math.Min(margin, Math.Max(0, (workingArea.Height - 1) / 2));
             int width = Math.Min(ScaleInt(436, dpiScale), Math.Max(1, workingArea.Width - 2 * insetX));
-            int height = Math.Min(ScaleInt(628, dpiScale), Math.Max(1, workingArea.Height - 2 * insetY));
+            int height = Math.Min(ScaleInt(768, dpiScale), Math.Max(1, workingArea.Height - 2 * insetY));
 
             int x = Math.Max(workingArea.Left + insetX, Math.Min(anchor.Right - width, workingArea.Right - width - insetX));
             int y = anchor.Top - height - margin;
@@ -202,11 +218,27 @@ namespace HogWatch
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
+            if (!Visible)
+            {
+                _rowHits.Clear();
+                _groups = new List<ProcessGroupInfo>();
+            }
             if (!Visible && _isAdjustingPosition)
             {
                 _isAdjustingPosition = false;
                 if (DragModeChanged != null) DragModeChanged(false);
             }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // Alt+F4 should behave like Escape. The context reuses this form.
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -236,6 +268,73 @@ namespace HogWatch
             {
                 if (ManualRefreshRequested != null) ManualRefreshRequested();
             }
+            else if (e.KeyCode == Keys.PageUp || e.KeyCode == Keys.PageDown ||
+                     e.KeyCode == Keys.Home || e.KeyCode == Keys.End)
+            {
+                if (HandleListScrollKey(e.KeyCode)) e.Handled = true;
+            }
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (key == Keys.PageUp || key == Keys.PageDown || key == Keys.Home || key == Keys.End)
+            {
+                return true;
+            }
+            return base.IsInputKey(keyData);
+        }
+
+        private bool HandleListScrollKey(Keys key)
+        {
+            if (_maxScroll <= 0) return false;
+            if (key == Keys.Home)
+            {
+                SetScrollOffset(0);
+                return true;
+            }
+            if (key == Keys.End)
+            {
+                SetScrollOffset(_maxScroll);
+                return true;
+            }
+            int step = _listPageStep > 0 ? _listPageStep : Math.Max(1, _listViewportRect.Height);
+            if (key == Keys.PageUp)
+            {
+                SetScrollOffset(_scrollOffset - step);
+                return true;
+            }
+            if (key == Keys.PageDown)
+            {
+                SetScrollOffset(_scrollOffset + step);
+                return true;
+            }
+            return false;
+        }
+
+        private void SetScrollOffset(int offset)
+        {
+            if (offset < 0) offset = 0;
+            if (offset > _maxScroll) offset = _maxScroll;
+            if (offset == _scrollOffset) return;
+            _listChangedSinceMouseDown = true;
+            _scrollOffset = offset;
+            _rowHits.Clear();
+            if (_lastHoverKey.Length > 0)
+            {
+                _lastHoverKey = string.Empty;
+                _toolTip.Hide(this);
+            }
+            Invalidate();
+        }
+
+        private void ResetScrollToTop()
+        {
+            _scrollOffset = 0;
+            _rowHits.Clear();
+            _lastHoverKey = string.Empty;
+            _toolTip.Hide(this);
+            Invalidate();
         }
 
         private string ComputeHoverKey(Point pt, out bool clickable)
@@ -249,8 +348,8 @@ namespace HogWatch
             if (_btnSettingsRect.Contains(pt)) return "btn:set";
             if (_btnCloseRect.Contains(pt)) return "btn:close";
             if (_btnSortRect.Contains(pt)) return "btn:sort";
-            if (_btnTrimRect.Contains(pt)) return "btn:trim";
-            if (_btnDeepTrimRect.Width > 0 && _btnDeepTrimRect.Contains(pt)) return "btn:deeptrim";
+            if (!_cleaning && _btnTrimRect.Contains(pt)) return "btn:trim";
+            if (!_cleaning && _btnDeepTrimRect.Width > 0 && _btnDeepTrimRect.Contains(pt)) return "btn:deeptrim";
             if (_btnMoveRect.Width > 0 && _btnMoveRect.Contains(pt)) return "btn:move";
 
             if (_isAdjustingPosition)
@@ -361,17 +460,23 @@ namespace HogWatch
             base.OnMouseWheel(e);
             if (_maxScroll > 0)
             {
-                _scrollOffset -= e.Delta / 3;
-                if (_scrollOffset < 0) _scrollOffset = 0;
-                if (_scrollOffset > _maxScroll) _scrollOffset = _maxScroll;
-                Invalidate();
+                _listChangedSinceMouseDown = true;
+                int delta = e.Delta / 3;
+                if (delta == 0 && e.Delta != 0) delta = e.Delta > 0 ? 1 : -1;
+                SetScrollOffset(_scrollOffset - delta);
             }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            _listChangedSinceMouseDown = false;
         }
 
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
-            if (e.Button != MouseButtons.Left) return;
+            if (e.Button != MouseButtons.Left || _listChangedSinceMouseDown) return;
 
             Point pt = e.Location;
             if (_btnCloseRect.Contains(pt))
@@ -453,17 +558,19 @@ namespace HogWatch
             {
                 _config.SortByCommit = !_config.SortByCommit;
                 if (!_config.Save()) ShowTemporaryStatus(Strings.MsgSettingsSaveFailed);
+                ResetScrollToTop();
+                _groups = new List<ProcessGroupInfo>();
                 if (ManualRefreshRequested != null) ManualRefreshRequested();
                 return;
             }
             if (_btnTrimRect.Contains(pt))
             {
-                if (GentleCleanRequested != null) GentleCleanRequested();
+                if (!_cleaning && GentleCleanRequested != null) GentleCleanRequested();
                 return;
             }
             if (_btnDeepTrimRect.Width > 0 && _btnDeepTrimRect.Contains(pt))
             {
-                if (DeepCleanRequested != null) DeepCleanRequested();
+                if (!_cleaning && DeepCleanRequested != null) DeepCleanRequested();
                 return;
             }
 
@@ -479,14 +586,16 @@ namespace HogWatch
                     }
                     if (!hit.IsChild && hit.RowRect.Contains(pt))
                     {
-                        if (string.Equals(_expandedGroupName, hit.GroupName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _expandedGroupName = null;
-                        }
-                        else
-                        {
-                            _expandedGroupName = hit.GroupName;
-                        }
+                        bool expanding = !string.Equals(_expandedGroupName, hit.GroupName, StringComparison.OrdinalIgnoreCase);
+                        _expandedGroupName = expanding ? hit.GroupName : null;
+                        int groupRowH;
+                        int childRowH;
+                        RefreshScrollMetrics(GetCurrentLayoutScale(), out groupRowH, out childRowH);
+                        if (expanding) ScrollFirstChildIntoView(groupRowH, childRowH);
+                        if (ExpansionChanged != null) ExpansionChanged();
+                        _rowHits.Clear();
+                        _lastHoverKey = string.Empty;
+                        _toolTip.Hide(this);
                         Invalidate();
                         return;
                     }
@@ -552,11 +661,49 @@ namespace HogWatch
             return logicalPx * scale;
         }
 
+        private float GetCurrentLayoutScale()
+        {
+            float dpiScale = IsHandleCreated ? NativeMethods.GetScaleForWindow(Handle) : 1.0f;
+            return FitLayoutScale(ClientSize.Width, ClientSize.Height, dpiScale);
+        }
+
+        private void RefreshScrollMetrics(float scale, out int groupRowH, out int childRowH)
+        {
+            bool swiss = _config.Skin == SkinStyle.Swiss;
+            groupRowH = ScaleInt(swiss ? 30 : 34, scale);
+            childRowH = ScaleInt(24, scale);
+            int totalH = 0;
+            for (int i = 0; i < _groups.Count; i++)
+            {
+                totalH += groupRowH;
+                if (string.Equals(_expandedGroupName, _groups[i].Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    totalH += _groups[i].Children.Count * childRowH;
+                }
+            }
+            _maxScroll = Math.Max(0, totalH - _listViewportRect.Height);
+            if (_scrollOffset < 0) _scrollOffset = 0;
+            if (_scrollOffset > _maxScroll) _scrollOffset = _maxScroll;
+        }
+
+        private void ScrollFirstChildIntoView(int groupRowH, int childRowH)
+        {
+            // A different expanded group above this row may have just collapsed.
+            int index = _groups.FindIndex(delegate(ProcessGroupInfo group)
+            {
+                return string.Equals(group.Name, _expandedGroupName, StringComparison.OrdinalIgnoreCase);
+            });
+            if (index < 0 || _listViewportRect.Height <= 0) return;
+            int top = index * groupRowH;
+            int bottom = top + groupRowH + childRowH;
+            SetScrollOffset(Math.Max(bottom - _listViewportRect.Height, Math.Min(top, _scrollOffset)));
+        }
+
         // Crisp Win32 ClearType subpixel rendering for all UI text <= 14pt (zero blur!)
         private static void DrawFluidText(Graphics g, string text, Font font, Rectangle rect, Color color, StringAlignment hAlign)
         {
             if (string.IsNullOrEmpty(text)) return;
-            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            TextFormatFlags flags = TextFormatFlags.PreserveGraphicsClipping | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
             if (hAlign == StringAlignment.Far) flags |= TextFormatFlags.Right;
             else if (hAlign == StringAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
             else flags |= TextFormatFlags.Left;
@@ -1434,7 +1581,7 @@ namespace HogWatch
             Rectangle head = new Rectangle(card.Left + pad, card.Top + ScaleInt(8, scale), card.Width - pad * 2, ScaleInt(22, scale));
             using (Font hf = Typography.CreateUiFont(9.4f, true, IsChinese))
             {
-                DrawFluidText(g, Strings.TopHogsTitle, hf, head, _palette.TextPrimary, StringAlignment.Near);
+                DrawFluidText(g, string.Format(Strings.TopHogsTitle, _groups.Count), hf, head, _palette.TextPrimary, StringAlignment.Near);
             }
 
             int sortW = ScaleInt(76, scale);
@@ -1455,7 +1602,7 @@ namespace HogWatch
             Rectangle head = new Rectangle(area.Left, area.Top, area.Width, ScaleInt(20, scale));
             using (Font hf = IsChinese ? Typography.CreateUiFont(8.2f, true, true) : Typography.CreateMonoFont(7.6f, true))
             {
-                DrawFluidText(g, Strings.SwissTopGroups, hf, head, _palette.TextSecondary, StringAlignment.Near);
+                DrawFluidText(g, string.Format(Strings.SwissTopGroups, _groups.Count), hf, head, _palette.TextSecondary, StringAlignment.Near);
                 int sortW = ScaleInt(74, scale);
                 _btnSortRect = new Rectangle(head.Right - sortW, head.Top, sortW, head.Height);
                 Color sortCol = _btnSortRect.Contains(_mousePos) ? _palette.AccentBlue : _palette.TextSecondary;
@@ -1473,23 +1620,13 @@ namespace HogWatch
             if (_listViewportRect.Width <= 0 || _listViewportRect.Height <= 0)
             {
                 _maxScroll = 0;
+                _listPageStep = 0;
                 return;
             }
-            int groupRowH = ScaleInt(swiss ? 30 : 34, scale);
-            int childRowH = ScaleInt(24, scale);
-            int totalH = 0;
-
-            for (int i = 0; i < _groups.Count; i++)
-            {
-                totalH += groupRowH;
-                if (string.Equals(_expandedGroupName, _groups[i].Name, StringComparison.OrdinalIgnoreCase))
-                {
-                    totalH += _groups[i].Children.Count * childRowH;
-                }
-            }
-
-            _maxScroll = Math.Max(0, totalH - _listViewportRect.Height);
-            if (_scrollOffset > _maxScroll) _scrollOffset = _maxScroll;
+            int groupRowH;
+            int childRowH;
+            RefreshScrollMetrics(scale, out groupRowH, out childRowH);
+            _listPageStep = Math.Max(groupRowH, _listViewportRect.Height - groupRowH);
 
             GraphicsState saved = g.Save();
             g.SetClip(_listViewportRect);
@@ -1509,6 +1646,7 @@ namespace HogWatch
             {
                 for (int i = 0; i < _groups.Count; i++)
                 {
+                    if (curY >= _listViewportRect.Bottom) break;
                     ProcessGroupInfo grp = _groups[i];
                     Rectangle rowRect = new Rectangle(_listViewportRect.Left, curY, _listViewportRect.Width - ScaleInt(6, scale), groupRowH - ScaleInt(2, scale));
                     bool expanded = string.Equals(_expandedGroupName, grp.Name, StringComparison.OrdinalIgnoreCase);
@@ -1603,7 +1741,7 @@ namespace HogWatch
                                 if (groupTargets != null) DrawKillChip(g, killRect, Strings.TagKill, scale, false);
                             }
 
-                            AddHit(rowRect, groupTargets == null ? Rectangle.Empty : killRect, false, grp.Name, groupTargets);
+                            AddHit(rowRect, groupTargets == null || !(hover || expanded) ? Rectangle.Empty : killRect, false, grp.Name, groupTargets);
                         }
                     }
 
@@ -1613,6 +1751,7 @@ namespace HogWatch
                     {
                         for (int c = 0; c < grp.Children.Count; c++)
                         {
+                            if (curY >= _listViewportRect.Bottom) break;
                             ProcessItemInfo child = grp.Children[c];
                             Rectangle cRect = new Rectangle(_listViewportRect.Left + ScaleInt(26, scale), curY, _listViewportRect.Width - ScaleInt(32, scale), childRowH - ScaleInt(2, scale));
                             if (cRect.Bottom >= _listViewportRect.Top && cRect.Top <= _listViewportRect.Bottom)
@@ -1658,6 +1797,7 @@ namespace HogWatch
             if (_maxScroll > 0)
             {
                 int trackH = _listViewportRect.Height;
+                int totalH = trackH + _maxScroll;
                 int thumbH = Math.Min(trackH, Math.Max(ScaleInt(24, scale), (int)(trackH * ((double)trackH / totalH))));
                 int thumbY = _listViewportRect.Top + (int)((trackH - thumbH) * ((double)_scrollOffset / _maxScroll));
                 using (SolidBrush sb = new SolidBrush(_palette.Border))
@@ -1740,7 +1880,15 @@ namespace HogWatch
 
         private void DrawPillButton(Graphics g, Rectangle rect, string text, Color bg, Color fg, int radius, Color? borderColor)
         {
-            bool hover = rect.Contains(_mousePos);
+            bool busy = _cleaning && (rect == _btnTrimRect || rect == _btnDeepTrimRect);
+            if (busy)
+            {
+                if (_deepCleaning == (rect == _btnDeepTrimRect)) text = Strings.BtnCleaning;
+                bg = _palette.TrackBg;
+                fg = _palette.TextSecondary;
+                borderColor = null;
+            }
+            bool hover = !busy && rect.Contains(_mousePos);
             Color fill = hover
                 ? (bg.A < 255 ? Color.FromArgb(Math.Min(255, bg.A + 28), bg.R, bg.G, bg.B) : ControlPaint.Light(bg, 0.08f))
                 : bg;

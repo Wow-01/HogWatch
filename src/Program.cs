@@ -29,7 +29,9 @@ namespace HogWatch
         private int _lastIconPercent = -1;
         private Color _lastIconAccent = Color.Empty;
         private SkinStyle? _lastIconSkin;
-        private DateTime _lastProcessRefresh = DateTime.MinValue;
+        private readonly Stopwatch _processAge = new Stopwatch();
+        private bool _readingProcesses;
+        private bool _refreshPending;
 
         // Menu items rebuilt/updated on language change
         private ToolStripMenuItem _miOpen;
@@ -86,6 +88,7 @@ namespace HogWatch
             _flyout = new DetailFlyoutForm(_config);
             _flyout.OpenSettingsRequested += OpenSettingsDialog;
             _flyout.ManualRefreshRequested += ForceRefreshAll;
+            _flyout.ExpansionChanged += RefreshProcesses;
             _flyout.CycleSkinRequested += CycleSkin;
             _flyout.ToggleLanguageRequested += ToggleLanguage;
             _flyout.GentleCleanRequested += RunQuickTrim;
@@ -372,12 +375,45 @@ namespace HogWatch
         {
             CaptureActiveForegroundPid();
             MemorySnapshot snap = _sampler.Sample();
-            List<ProcessGroupInfo> groups = MetricsSampler.GetTopProcessGroups(_config.SortByCommit, 12);
-            _lastProcessRefresh = DateTime.Now;
-            _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), groups);
+            _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), new List<ProcessGroupInfo>());
             float dpiScale;
             Rectangle anchor = _widget.GetAnchorScreenBounds(out dpiScale);
             _flyout.ShowAtAnchor(anchor, dpiScale);
+            RefreshProcesses();
+        }
+
+        // Keep enumeration and window-title queries off the UI thread. Coalesce
+        // fast changes and never publish an old sort or expansion over a new one.
+        private void RefreshProcesses()
+        {
+            if (!_flyout.Visible) return;
+            if (_readingProcesses)
+            {
+                _refreshPending = true;
+                return;
+            }
+            _readingProcesses = true;
+            _processAge.Restart();
+            bool byCommit = _config.SortByCommit;
+            string expanded = _flyout.ExpandedGroup;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<ProcessGroupInfo> groups = null;
+                try { groups = MetricsSampler.GetTopProcessGroups(byCommit, 0, true, expanded); }
+                catch (Win32Exception) { }
+                catch (InvalidOperationException) { }
+                catch (ArgumentException) { }
+                catch (System.Security.SecurityException) { }
+                Dispatch(delegate
+                {
+                    _readingProcesses = false;
+                    bool retry = _refreshPending;
+                    _refreshPending = false;
+                    if (_flyout.IsDisposed || !_flyout.Visible) return;
+                    if (retry) RefreshProcesses();
+                    else if (groups != null) _flyout.UpdateData(_sampler.Latest, _sampler.GetHistoryCopy(), groups);
+                });
+            });
         }
 
         private void ForceRefreshAll()
@@ -388,9 +424,8 @@ namespace HogWatch
 
             if (_flyout.Visible)
             {
-                List<ProcessGroupInfo> groups = MetricsSampler.GetTopProcessGroups(_config.SortByCommit, 12);
-                _lastProcessRefresh = DateTime.Now;
-                _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), groups);
+                _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), null);
+                RefreshProcesses();
             }
         }
 
@@ -403,13 +438,8 @@ namespace HogWatch
 
             if (_flyout.Visible)
             {
-                List<ProcessGroupInfo> groups = null;
-                if ((DateTime.Now - _lastProcessRefresh).TotalMilliseconds >= 3000)
-                {
-                    groups = MetricsSampler.GetTopProcessGroups(_config.SortByCommit, 12);
-                    _lastProcessRefresh = DateTime.Now;
-                }
-                _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), groups);
+                _flyout.UpdateData(snap, _sampler.GetHistoryCopy(), null);
+                if (!_readingProcesses && _processAge.ElapsedMilliseconds >= 3000) RefreshProcesses();
             }
 
             CheckAndSendAlert(snap);
@@ -424,14 +454,12 @@ namespace HogWatch
 
         private void OnSystemThemeChanged(object sender, UserPreferenceChangedEventArgs e)
         {
-            if (_widget.IsHandleCreated)
+            Dispatch(delegate
             {
-                _widget.BeginInvoke(new Action(delegate
-                {
-                    _widget.RefreshThemeAndRedraw();
-                    _flyout.RefreshAppearance();
-                }));
-            }
+                if (_widget.IsDisposed || _flyout.IsDisposed) return;
+                _widget.RefreshThemeAndRedraw();
+                _flyout.RefreshAppearance();
+            });
         }
 
         private void OnDisplaySettingsChanged(object sender, EventArgs e)
@@ -486,6 +514,7 @@ namespace HogWatch
         {
             if (_cleanRunning) return;
             _cleanRunning = true;
+            _flyout.SetCleaning(true, deep);
             CaptureActiveForegroundPid();
             int protectedPid = _lastForegroundPid;
             string title = deep ? Strings.DeepCleanBalloonTitle : Strings.TrimBalloonTitle;
@@ -507,6 +536,7 @@ namespace HogWatch
                 Dispatch(delegate
                 {
                     _cleanRunning = false;
+                    _flyout.SetCleaning(false, deep);
                     ForceRefreshAll();
                     string message;
                     if (result.Status == CleanStatus.Cancelled) message = Strings.MsgDeepCleanCancelled;
@@ -519,9 +549,12 @@ namespace HogWatch
                             ? string.Format(Strings.MsgDeepCleanResultFmt, result.TrimmedCount, change,
                                 result.ClearedSystemCache ? Strings.StatusSucceeded : Strings.StatusUnavailable,
                                 result.ClearedStandbyList ? Strings.StatusSucceeded : Strings.StatusUnavailable)
+                            : result.TrimmedCount == 0 ? string.Format(Strings.MsgNoneTrimmed, change)
                             : string.Format(Strings.MsgTrimmedFmt, result.TrimmedCount, change);
                     }
-                    ShowMessage(title, message, result.Status == CleanStatus.Completed ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                    bool unavailable = deep && (!result.ClearedSystemCache || !result.ClearedStandbyList);
+                    ShowMessage(title, message, result.Status == CleanStatus.Failed ||
+                        (result.Status == CleanStatus.Completed && unavailable) ? ToolTipIcon.Warning : ToolTipIcon.Info);
                 });
             });
         }

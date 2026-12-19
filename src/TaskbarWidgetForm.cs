@@ -35,6 +35,109 @@ namespace HogWatch
         private IntPtr _winEventHook = IntPtr.Zero;
         private NativeMethods.WinEventDelegate _winEventProc;
         private readonly System.Windows.Forms.Timer _zOrderTimer;
+        private bool _recheckAfterSwitch;
+        private TaskbarControl _hosted;
+        private IntPtr _failedTray;
+        private readonly System.Diagnostics.Stopwatch _retry = new System.Diagnostics.Stopwatch();
+
+        // Keep the controller outside Explorer's lifetime. Its small, replaceable
+        // child control shares the taskbar's stacking order even in Quick Settings.
+        private sealed class TaskbarControl : Control
+        {
+            internal readonly IntPtr Tray;
+
+            internal TaskbarControl(IntPtr tray)
+            {
+                Tray = tray;
+                SetStyle(ControlStyles.Selectable, false);
+                TabStop = false;
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.Parent = Tray;
+                    cp.ExStyle |= NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_NOACTIVATE;
+                    return cp;
+                }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
+                {
+                    m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private void ReleaseControl()
+        {
+            TaskbarControl old = _hosted;
+            if (old == null) return;
+            _hosted = null;
+            _lastRenderSignature = string.Empty;
+            _isHovered = false;
+            if (_isDragging)
+            {
+                _isDragging = _dragMoved = false;
+                _config.OffsetX = _dragStartOffsetX;
+            }
+            _toolTip.SetToolTip(old, null);
+            old.Dispose();
+        }
+
+        private void HideWidget()
+        {
+            ReleaseControl();
+            if (Visible) Hide();
+        }
+
+        private bool TryHost(IntPtr tray, int x, int y, int width, int height, float scale, string sig, bool repaint)
+        {
+            if (_hosted != null && (_hosted.Tray != tray || !_hosted.IsHandleCreated || _hosted.IsDisposed))
+                ReleaseControl();
+            if (_failedTray == tray && _retry.ElapsedMilliseconds < 5000) return false;
+            NativeMethods.POINT local = new NativeMethods.POINT(x, y);
+            if (!NativeMethods.ScreenToClient(tray, ref local)) return false;
+            try
+            {
+                bool created = _hosted == null;
+                if (created)
+                {
+                    if (!NativeMethods.IsShellTaskbar(tray)) return false;
+                    // The hidden form dispatches foreground and Explorer restart events.
+                    if (!IsHandleCreated) CreateHandle();
+                    _hosted = new TaskbarControl(tray);
+                    _hosted.Bounds = new Rectangle(local.X, local.Y, width, height);
+                    _hosted.Cursor = Cursor;
+                    _hosted.MouseDown += delegate(object sender, MouseEventArgs e) { OnMouseDown(e); };
+                    _hosted.MouseMove += delegate(object sender, MouseEventArgs e) { OnMouseMove(e); };
+                    _hosted.MouseUp += delegate(object sender, MouseEventArgs e) { OnMouseUp(e); };
+                    _hosted.MouseEnter += delegate { OnMouseEnter(EventArgs.Empty); };
+                    _hosted.MouseLeave += delegate { OnMouseLeave(EventArgs.Empty); };
+                    _hosted.MouseCaptureChanged += delegate { OnMouseCaptureChanged(EventArgs.Empty); };
+                    _toolTip.SetToolTip(_hosted, _toolTip.GetToolTip(this));
+                }
+
+                IntPtr child = _hosted.Handle;
+                if (NativeMethods.GetAncestor(child, NativeMethods.GA_ROOT) != tray) return false;
+                if (created || repaint || sig != _lastRenderSignature)
+                {
+                    if (!RenderAndCommitLayered(child, local.X, local.Y, width, height, scale)) return false;
+                    _lastRenderSignature = sig;
+                }
+                if (created || repaint || !NativeMethods.IsWindowVisible(child))
+                    return NativeMethods.SetWindowPos(child, IntPtr.Zero, local.X, local.Y, width, height,
+                        NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                return true;
+            }
+            catch (System.ComponentModel.Win32Exception) { return false; }
+        }
 
         public event Action ToggleFlyoutRequested;
         public event Action OffsetChanged;
@@ -48,6 +151,8 @@ namespace HogWatch
             _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
 
             FormBorderStyle = FormBorderStyle.None;
+            MinimizeBox = false;
+            MaximizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
@@ -95,8 +200,10 @@ namespace HogWatch
             {
                 BeginInvoke(new Action(delegate
                 {
-                    EnsureAboveTaskbar();
-                    UpdateTaskbarPosition(false);
+                    if (IsDisposed || Disposing || !IsHandleCreated) return;
+                    // Explorer may raise the taskbar again after the foreground event.
+                    _recheckAfterSwitch = true;
+                    UpdateTaskbarPosition(false, true);
                 }));
             }
             catch
@@ -106,7 +213,32 @@ namespace HogWatch
 
         public void EnsureAboveTaskbar()
         {
-            if (!IsHandleCreated || IsDisposed || !Visible || _config.DisplayMode == HostDisplayMode.TrayOnly) return;
+            if (!IsHandleCreated || IsDisposed || _config.DisplayMode == HostDisplayMode.TrayOnly) return;
+            if (_recheckAfterSwitch)
+            {
+                _recheckAfterSwitch = false;
+                UpdateTaskbarPosition(true, true);
+                return;
+            }
+            if (_hosted != null)
+            {
+                if (!_hosted.IsHandleCreated || !NativeMethods.IsWindowVisible(_hosted.Handle))
+                {
+                    UpdateTaskbarPosition(true);
+                    return;
+                }
+                IntPtr hit = NativeMethods.WindowFromPoint(new NativeMethods.POINT(_lastX + _lastW / 2, _lastY + _lastH / 2));
+                if (hit != _hosted.Handle && NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT) == _hosted.Tray)
+                    NativeMethods.SetWindowPos(_hosted.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                return;
+            }
+            if (!Visible) return;
+            if (NativeMethods.IsIconic(Handle) || !NativeMethods.IsWindowVisible(Handle))
+            {
+                UpdateTaskbarPosition(true, true);
+                return;
+            }
             // Keep the overlay independent of Explorer's window lifetime.
             IntPtr trayHwnd = NativeMethods.FindWindowW("Shell_TrayWnd", null);
             if (trayHwnd == IntPtr.Zero || !NativeMethods.IsWindowVisible(trayHwnd))
@@ -150,7 +282,7 @@ namespace HogWatch
             }
             if (_taskbarCreatedMsg != 0 && (uint)m.Msg == _taskbarCreatedMsg && !Disposing && !IsDisposed)
             {
-                BeginInvoke(new Action(delegate { UpdateTaskbarPosition(true); }));
+                BeginInvoke(new Action(delegate { _failedTray = IntPtr.Zero; UpdateTaskbarPosition(true); }));
             }
             base.WndProc(ref m);
         }
@@ -181,6 +313,7 @@ namespace HogWatch
                 {
                     _dragUnlocked = value;
                     Cursor = _dragUnlocked ? Cursors.SizeWE : Cursors.Hand;
+                    if (_hosted != null) _hosted.Cursor = Cursor;
                     _lastRenderSignature = string.Empty;
                     UpdateTaskbarPosition(true);
                 }
@@ -202,6 +335,7 @@ namespace HogWatch
                 if (_toolTip.GetToolTip(this) != tip)
                 {
                     _toolTip.SetToolTip(this, tip);
+                    if (_hosted != null && _hosted.IsHandleCreated) _toolTip.SetToolTip(_hosted, tip);
                 }
             }
 
@@ -212,7 +346,7 @@ namespace HogWatch
         {
             if (_config.DisplayMode == HostDisplayMode.TrayOnly)
             {
-                if (Visible) Hide();
+                HideWidget();
                 return;
             }
             _lastRenderSignature = string.Empty;
@@ -222,9 +356,9 @@ namespace HogWatch
         internal Rectangle GetAnchorScreenBounds(out float dpiScale)
         {
             IntPtr trayHwnd = NativeMethods.FindWindowW("Shell_TrayWnd", null);
-            if (Visible && _lastW > 0 && _lastH > 0)
+            if ((_hosted != null && _hosted.IsHandleCreated || Visible) && _lastW > 0 && _lastH > 0)
             {
-                dpiScale = NativeMethods.GetScaleForWindow(Handle);
+                dpiScale = NativeMethods.GetScaleForWindow(_hosted != null ? _hosted.Handle : Handle);
                 return new Rectangle(_lastX, _lastY, _lastW, _lastH);
             }
 
@@ -237,9 +371,14 @@ namespace HogWatch
 
         public void UpdateTaskbarPosition(bool forceRepaint)
         {
+            UpdateTaskbarPosition(forceRepaint, false);
+        }
+
+        private void UpdateTaskbarPosition(bool forceRepaint, bool restoreOrder)
+        {
             if (_config.DisplayMode == HostDisplayMode.TrayOnly)
             {
-                if (Visible) Hide();
+                HideWidget();
                 return;
             }
 
@@ -249,7 +388,7 @@ namespace HogWatch
                 !NativeMethods.GetWindowRect(trayHwnd, out trayRect) ||
                 trayRect.Width <= 100 || trayRect.Height <= 20)
             {
-                if (Visible) Hide();
+                HideWidget();
                 return;
             }
 
@@ -258,7 +397,7 @@ namespace HogWatch
             if (trayRect.Top >= hostBounds.Bottom - 4 || trayRect.Bottom <= hostBounds.Top + 4 ||
                 IsFullscreenAppActive(hostBounds, trayHwnd))
             {
-                if (Visible) Hide();
+                HideWidget();
                 return;
             }
 
@@ -296,14 +435,34 @@ namespace HogWatch
             if (y < hostBounds.Top) y = hostBounds.Top;
             if (y + desiredH > hostBounds.Bottom) y = Math.Max(hostBounds.Top, hostBounds.Bottom - desiredH);
 
-            bool geometryChanged = (x != _lastX || y != _lastY || desiredW != _lastW || desiredH != _lastH || !Visible);
+            bool geometryChanged = x != _lastX || y != _lastY || desiredW != _lastW || desiredH != _lastH;
             string sig = BuildRenderSignature(desiredW, desiredH);
+            if (TryHost(trayHwnd, x, y, desiredW, desiredH, scale, sig, forceRepaint || geometryChanged))
+            {
+                _failedTray = IntPtr.Zero;
+                if (Visible) Hide();
+                _lastX = x;
+                _lastY = y;
+                _lastW = desiredW;
+                _lastH = desiredH;
+                return;
+            }
+            ReleaseControl();
+            _failedTray = trayHwnd;
+            _retry.Restart();
+            geometryChanged |= !Visible;
             bool visualChanged = forceRepaint || geometryChanged || !string.Equals(sig, _lastRenderSignature, StringComparison.Ordinal);
 
             if (!Visible)
             {
                 Bounds = new Rectangle(x, y, desiredW, desiredH);
                 Show();
+            }
+            else if (NativeMethods.IsIconic(Handle) || !NativeMethods.IsWindowVisible(Handle))
+            {
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNOACTIVATE);
+                visualChanged = true;
+                restoreOrder = true;
             }
 
             _lastX = x;
@@ -314,10 +473,10 @@ namespace HogWatch
             if (visualChanged)
             {
                 // Only cache pixels Windows accepted. A new shell or display can reject an in-flight draw.
-                _lastRenderSignature = RenderAndCommitLayered(x, y, desiredW, desiredH, scale) ? sig : string.Empty;
+                _lastRenderSignature = RenderAndCommitLayered(Handle, x, y, desiredW, desiredH, scale) ? sig : string.Empty;
             }
 
-            if (geometryChanged || !NativeMethods.IsWindowAbove(Handle, trayHwnd))
+            if (restoreOrder || geometryChanged || !NativeMethods.IsWindowAbove(Handle, trayHwnd))
             {
                 NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, x, y, desiredW, desiredH,
                     NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
@@ -400,7 +559,7 @@ namespace HogWatch
             }
         }
 
-        private bool RenderAndCommitLayered(int screenX, int screenY, int w, int h, float scale)
+        private bool RenderAndCommitLayered(IntPtr destination, int screenX, int screenY, int w, int h, float scale)
         {
             if (w <= 4 || h <= 4) return false;
 
@@ -452,7 +611,7 @@ namespace HogWatch
                     }
                 }
 
-                return NativeMethods.CommitLayeredBitmap(Handle, bmp, screenX, screenY, 255);
+                return NativeMethods.CommitLayeredBitmap(destination, bmp, screenX, screenY, 255);
             }
         }
 
@@ -711,27 +870,35 @@ namespace HogWatch
         private bool IsFullscreenAppActive(Rectangle primaryBounds, IntPtr trayHwnd)
         {
             IntPtr fg = NativeMethods.GetForegroundWindow();
-            if (fg == IntPtr.Zero || fg == trayHwnd || (IsHandleCreated && fg == Handle))
+            if (fg == IntPtr.Zero || fg == trayHwnd || (IsHandleCreated && fg == Handle) ||
+                !NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
             {
                 return false;
             }
 
             string cls = NativeMethods.GetWindowClassName(fg);
-            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "NotifyIconOverflowWindow" || cls == "Windows.UI.Core.CoreWindow")
+            if (cls == "ControlCenterWindow" || cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                cls == "TopLevelWindowForOverflowXamlIsland" || cls == "NotifyIconOverflowWindow" || cls == "Windows.UI.Core.CoreWindow")
             {
                 return false;
             }
 
-            NativeMethods.RECT r;
-            if (!NativeMethods.GetWindowRect(fg, out r))
-            {
-                return false;
-            }
+            // GetWindowRect includes invisible resize borders. Only suppress the
+            // widget for an actual screen-sized content area on the host monitor.
+            NativeMethods.RECT client;
+            NativeMethods.POINT origin = new NativeMethods.POINT(0, 0);
+            if (!NativeMethods.GetClientRect(fg, out client) ||
+                !NativeMethods.ClientToScreen(fg, ref origin)) return false;
+            return IsFullscreenContent(primaryBounds, new Rectangle(origin.X, origin.Y, client.Width, client.Height));
+        }
 
-            return r.Left <= primaryBounds.Left &&
-                   r.Top <= primaryBounds.Top &&
-                   r.Right >= primaryBounds.Right &&
-                   r.Bottom >= primaryBounds.Bottom;
+        internal static bool IsFullscreenContent(Rectangle monitor, Rectangle content)
+        {
+            const int tolerance = 1;
+            return Math.Abs(content.Left - monitor.Left) <= tolerance &&
+                Math.Abs(content.Top - monitor.Top) <= tolerance &&
+                Math.Abs(content.Right - monitor.Right) <= tolerance &&
+                Math.Abs(content.Bottom - monitor.Bottom) <= tolerance;
         }
 
         private static int ScaleInt(int logicalPx, float scale)
@@ -808,7 +975,7 @@ namespace HogWatch
                     _dragMoved = false;
                     _dragStartScreenX = Cursor.Position.X;
                     _dragStartOffsetX = _config.OffsetX;
-                    Capture = true;
+                    if (_hosted != null) _hosted.Capture = true; else Capture = true;
                 }
             }
             else if (e.Button == MouseButtons.Right && _menu != null)
@@ -840,7 +1007,7 @@ namespace HogWatch
                 if (_isDragging)
                 {
                     _isDragging = false;
-                    Capture = false;
+                    if (_hosted != null) _hosted.Capture = false; else Capture = false;
                     if (_dragMoved)
                     {
                         if (!_config.Save())
@@ -870,7 +1037,7 @@ namespace HogWatch
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             base.OnMouseCaptureChanged(e);
-            if (_isDragging && !Capture)
+            if (_isDragging && !(_hosted != null ? _hosted.Capture : Capture))
             {
                 // Capture was lost (Alt+Tab, shell restart, etc.). Cancel the in-flight
                 // drag instead of leaving a half-applied offset or a stuck drag state.
@@ -892,6 +1059,7 @@ namespace HogWatch
                     NativeMethods.UnhookWinEvent(_winEventHook);
                     _winEventHook = IntPtr.Zero;
                 }
+                ReleaseControl();
                 _toolTip.Dispose();
             }
             base.Dispose(disposing);

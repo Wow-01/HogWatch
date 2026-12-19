@@ -26,12 +26,13 @@ HogWatch floats cleanly over the right side of the Windows 11 taskbar, warns you
 
 ## Key Features
 
-- **True Transparent Taskbar Widget**: Built on Win32 32-bit per-pixel alpha layered rendering (`UpdateLayeredWindow`) so it floats natively without an opaque box; stays above the taskbar using topmost positioning and foreground hooks, and auto-hides for fullscreen apps/games or auto-hidden taskbars.
+- **True Transparent Taskbar Widget**: A layered child window created by HogWatch shares the Windows taskbar’s stacking order when Quick Settings opens. If the taskbar cannot host it, HogWatch falls back to a standalone overlay. The widget hides for fullscreen apps and hidden taskbars.
 - **Physical RAM + Commit Redline Guard**:
   - Compact readout defaults to `RAM xx%` (switchable to `RAM 10.3G` or `66% · 10.3G`);
   - Three-tier status colors (Normal → ≥75% Amber → ≥85% Crimson);
   - **Commit OOM Override**: Automatically switches to a red `CMT xx%` badge when Commit Charge approaches the limit. High commit or low available RAM can trigger desktop notifications in every display mode. Notifications show memory figures by default. The top three process names are optional.
 - **Grouped Top Memory Hogs**:
+  - All groups with readable memory metrics refresh in the background. Window titles are read only for the expanded group.
   - Aggregates multi-process apps (`chrome`, `node`, `python`, `Code`, etc.) into clean rows;
   - Toggle sorting by **Commit (Private Bytes)** or **Physical (Working Set)**;
   - **Click any group to expand individual PIDs** and request termination after confirmation. HogWatch protects critical system processes and limits termination to the confirmed instances in the current user session.
@@ -69,6 +70,7 @@ The output binary will be created at `.\out\HogWatch.exe`. Run `.\package.ps1 -T
 | **Move Icon** button in detail flyout | Unlocks direct left-drag on the taskbar widget + inline `←` / `→` nudge & reset bar |
 | `Shift` + **Left-drag** on taskbar widget | Fine-tune horizontal taskbar offset anytime (auto-saved) |
 | Flyout header icons (left to right) | Switch Language (`EN`/`中`) · Switch Skin · Pin Panel · Refresh (`F5`) · Task Manager · Settings · Close (`Esc`) |
+| Mouse wheel, `Page Up` / `Page Down`, `Home` / `End` | Scroll, page through the list, or jump to the first or last group |
 | **Click any process group row** | Expand child PIDs & window titles to terminate a specific leaking process |
 
 ---
@@ -80,8 +82,9 @@ The output binary will be created at `.\out\HogWatch.exe`. Run `.\package.ps1 -T
 - **Does HogWatch inject into `explorer.exe`?**  
   **No.** It runs purely as a standard user-mode process with zero shell injection, zero network access, and zero dependency on Windows debug symbols. See [SECURITY.md](SECURITY.md) for the full privilege boundary and security policy.
 - **What is the difference between "Gentle Clean" and "Deep Clean"?**  
-  - **Gentle Clean** trims eligible background working sets in your current user session. It skips the foreground executable and protected system processes.
-  - **Deep Clean** requests UAC as needed for a short-lived helper. It attempts to clear the system file cache and standby list. It also trims eligible background processes when elevation uses the same account. Elevating with a different administrator account limits the helper to system cache operations.
+  - **Gentle Clean** trims up to eight eligible background working sets, largest first. Each must be at least 64 MiB and use less than 10% of one CPU core during sampling.
+  - **Deep Clean** requests UAC as needed for a short-lived helper. It attempts to clear the system file cache and standby list. With same-account elevation, it also targets background working sets of at least 16 MiB using less than 50% of one core. Elevating with a different administrator account limits the helper to system cache operations.
+  - Both modes skip protected processes, the foreground application and its executable siblings. Working-set trimming is restricted to the current user and session. The roughly 250 ms sample measures recent CPU activity only. A quiet process can still have important work in progress.
   - The reported number is the net change in available physical memory. Working-set and cache trimming do not decommit application allocations. Accessing evicted pages can bring them back into memory.
 
 ---

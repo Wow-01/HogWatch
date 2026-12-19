@@ -228,7 +228,7 @@ namespace HogWatch
             return busy;
         }
 
-        public static List<ProcessGroupInfo> GetTopProcessGroups(bool sortByCommit, int topN, bool includeDetails = true)
+        public static List<ProcessGroupInfo> GetTopProcessGroups(bool sortByCommit, int topN, bool includeDetails = true, string expandedGroup = null)
         {
             Dictionary<string, ProcessGroupInfo> map = new Dictionary<string, ProcessGroupInfo>(StringComparer.OrdinalIgnoreCase);
             Process[] procs = null;
@@ -254,7 +254,7 @@ namespace HogWatch
                         if (priv <= 0 && ws <= 0) continue;
 
                         string title = string.Empty;
-                        if (includeDetails)
+                        if (includeDetails && string.Equals(expandedGroup, name, StringComparison.OrdinalIgnoreCase))
                         {
                             try { title = p.MainWindowTitle; } catch { }
                         }
@@ -264,7 +264,7 @@ namespace HogWatch
                         {
                             grp = new ProcessGroupInfo();
                             grp.Name = name;
-                            grp.IsProtected = ProtectedNames.Contains(name);
+                            grp.IsProtected = IsProtectedName(name);
                             map[name] = grp;
                         }
 
@@ -300,7 +300,7 @@ namespace HogWatch
                 {
                     long av = sortByCommit ? a.PrivateBytes : a.WorkingSetBytes;
                     long bv = sortByCommit ? b.PrivateBytes : b.WorkingSetBytes;
-                    return bv.CompareTo(av);
+                    return av == bv ? a.Pid.CompareTo(b.Pid) : bv.CompareTo(av);
                 });
             }
 
@@ -308,7 +308,7 @@ namespace HogWatch
             {
                 long av = sortByCommit ? a.TotalPrivateBytes : a.TotalWorkingSetBytes;
                 long bv = sortByCommit ? b.TotalPrivateBytes : b.TotalWorkingSetBytes;
-                return bv.CompareTo(av);
+                return av == bv ? StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name) : bv.CompareTo(av);
             });
 
             if (topN > 0 && list.Count > topN)
@@ -345,6 +345,8 @@ namespace HogWatch
 
         private static void MeasureMemoryChange(TrimResult result, ulong? before)
         {
+            // Sample on the worker after immediate page faults have had a chance to settle.
+            System.Threading.Thread.Sleep(350);
             ulong? after = ReadAvailableMemory();
             if (before.HasValue && after.HasValue)
             {
@@ -357,12 +359,34 @@ namespace HogWatch
         {
             ulong? before = ReadAvailableMemory();
             TrimResult result = new TrimResult();
-            result.TrimmedCount = TrimCurrentUserWorkingSets(protectedPid);
+            result.TrimmedCount = TrimCurrentUserWorkingSets(protectedPid, 0, false);
             MeasureMemoryChange(result, before);
             return result;
         }
 
-        private static int TrimCurrentUserWorkingSets(int protectedPid, int callerPid = 0)
+        private sealed class TrimCandidate
+        {
+            internal ProcessIdentity Identity;
+            internal long WorkingSet;
+            internal ulong CpuTicks;
+            internal long Timestamp;
+        }
+
+        internal const int GentleLimit = 8;
+
+        internal static bool IsLargeEnough(long bytes, bool deep)
+        {
+            return bytes >= (deep ? 16L : 64L) * 1024 * 1024;
+        }
+
+        internal static bool IsQuietEnough(ulong start, ulong end, double elapsedMs, bool deep)
+        {
+            // GetProcessTimes uses 100 ns units. Express activity as a fraction of one core.
+            return elapsedMs > 0 && end >= start &&
+                end - start < elapsedMs * 10000.0 * (deep ? 0.50 : 0.10);
+        }
+
+        private static int TrimCurrentUserWorkingSets(int protectedPid, int callerPid, bool deep)
         {
             int selfPid;
             uint session;
@@ -373,41 +397,66 @@ namespace HogWatch
             }
             if (session == 0) return 0;
 
-            // The helper verifies that the caller has the same token user before entering this path.
+            ProcessIdentity previous = ReadIdentity(protectedPid, null);
+            List<TrimCandidate> candidates = new List<TrimCandidate>();
+            foreach (Process process in Process.GetProcesses())
+            {
+                using (process)
+                {
+                    try
+                    {
+                        int pid = process.Id;
+                        if (pid <= 4 || pid == selfPid || pid == callerPid || pid == protectedPid ||
+                            process.SessionId != session || IsProtectedName(process.ProcessName)) continue;
+                        long bytes = process.WorkingSet64;
+                        if (!IsLargeEnough(bytes, deep)) continue;
+
+                        using (SafeProcessHandle handle = NativeMethods.OpenProcess(
+                            NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
+                        {
+                            ulong cpu;
+                            ProcessIdentity identity = ReadIdentity(handle, pid, out cpu);
+                            if (identity == null || IsProtectedName(Path.GetFileNameWithoutExtension(identity.ImagePath)) ||
+                                SameImage(identity, previous)) continue;
+                            candidates.Add(new TrimCandidate { Identity = identity, WorkingSet = bytes,
+                                CpuTicks = cpu, Timestamp = Stopwatch.GetTimestamp() });
+                        }
+                    }
+                    catch (InvalidOperationException) { }
+                    catch (Win32Exception) { }
+                }
+            }
+
+            if (candidates.Count == 0) return 0;
+            candidates.Sort(delegate(TrimCandidate a, TrimCandidate b) { return b.WorkingSet.CompareTo(a.WorkingSet); });
+            // One shared observation window for the whole batch, never a delay per PID.
+            System.Threading.Thread.Sleep(250);
+            int count = 0;
             using (WindowsIdentity user = WindowsIdentity.GetCurrent())
             {
-                int count = 0;
-                ProcessIdentity previousForeground = ReadIdentity(protectedPid, null);
-                foreach (Process process in Process.GetProcesses())
+                foreach (TrimCandidate candidate in candidates)
                 {
-                    using (process)
+                    if (!deep && count >= GentleLimit) break;
+                    int pid = candidate.Identity.Pid;
+                    using (SafeProcessHandle handle = NativeMethods.OpenProcess(
+                        NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION | NativeMethods.PROCESS_SET_QUOTA, false, pid))
                     {
-                        try
-                        {
-                            int pid = process.Id;
-                            if (pid <= 4 || pid == selfPid || pid == callerPid || pid == protectedPid ||
-                                pid == NativeMethods.GetForegroundProcessId() ||
-                                process.SessionId != session || IsProtectedName(process.ProcessName)) continue;
+                        ulong cpu;
+                        ProcessIdentity target = ReadIdentity(handle, pid, out cpu);
+                        double elapsed = (Stopwatch.GetTimestamp() - candidate.Timestamp) * 1000.0 / Stopwatch.Frequency;
+                        if (!candidate.Identity.Matches(target) || !IsQuietEnough(candidate.CpuTicks, cpu, elapsed, deep) ||
+                            !CanModifyProcess(handle, pid, user.User, session)) continue;
 
-                            using (SafeProcessHandle handle = NativeMethods.OpenProcess(
-                                NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION | NativeMethods.PROCESS_SET_QUOTA, false, pid))
-                            {
-                                ProcessIdentity target = ReadIdentity(handle, pid);
-                                if (target == null || IsProtectedName(Path.GetFileNameWithoutExtension(target.ImagePath)) ||
-                                    SameImage(target, previousForeground) ||
-                                    !CanModifyProcess(handle, pid, user.User, session)) continue;
-
-                                int foregroundPid = NativeMethods.GetForegroundProcessId();
-                                if (pid == foregroundPid || SameImage(target, ReadIdentity(foregroundPid, null))) continue;
-                                if (NativeMethods.EmptyWorkingSet(handle)) count++;
-                            }
-                        }
-                        catch (InvalidOperationException) { }
-                        catch (Win32Exception) { }
+                        int active = NativeMethods.GetForegroundProcessId();
+                        if (active <= 4 || active == pid) continue;
+                        ProcessIdentity foreground = ReadIdentity(active, null);
+                        if (foreground == null || SameImage(target, foreground) ||
+                            NativeMethods.GetForegroundProcessId() != active) continue;
+                        if (NativeMethods.EmptyWorkingSet(handle)) count++;
                     }
                 }
-                return count;
             }
+            return count;
         }
 
         private static bool SameImage(ProcessIdentity left, ProcessIdentity right)
@@ -431,9 +480,18 @@ namespace HogWatch
             using (SafeProcessHandle parent = NativeMethods.OpenProcess(
                 NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, parentPid))
             {
+                ProcessIdentity caller = ReadIdentity(parent, parentPid);
+                using (Process current = Process.GetCurrentProcess())
+                {
+                    uint parentSession;
+                    if (caller == null || parentPid == current.Id ||
+                        !string.Equals(caller.ImagePath, current.MainModule.FileName, StringComparison.OrdinalIgnoreCase) ||
+                        !NativeMethods.ProcessIdToSessionId((uint)parentPid, out parentSession) ||
+                        parentSession == 0 || parentSession != current.SessionId) return 1;
+                }
                 if (TokenMatchesUser(parent, user.User))
                 {
-                    trimmed = TrimCurrentUserWorkingSets(protectedPid, parentPid);
+                    trimmed = TrimCurrentUserWorkingSets(protectedPid, parentPid, true);
                 }
             }
 
@@ -520,11 +578,19 @@ namespace HogWatch
 
         private static ProcessIdentity ReadIdentity(SafeProcessHandle handle, int pid)
         {
+            ulong ignored;
+            return ReadIdentity(handle, pid, out ignored);
+        }
+
+        private static ProcessIdentity ReadIdentity(SafeProcessHandle handle, int pid, out ulong cpuTicks)
+        {
+            cpuTicks = 0;
             if (handle == null || handle.IsInvalid) return null;
             NativeMethods.FILETIME created, exited, kernel, user;
             uint exitCode;
             if (!NativeMethods.GetProcessTimes(handle, out created, out exited, out kernel, out user) ||
                 !NativeMethods.GetExitCodeProcess(handle, out exitCode) || exitCode != 259) return null;
+            cpuTicks = kernel.ToUInt64() + user.ToUInt64();
             StringBuilder image = new StringBuilder(1024);
             int capacity = image.Capacity;
             if (!NativeMethods.QueryFullProcessImageName(handle, 0, image, ref capacity)) return null;
@@ -538,9 +604,14 @@ namespace HogWatch
             SafeAccessTokenHandle token;
             if (!NativeMethods.OpenProcessToken(process, tokenQuery, out token)) return false;
             using (token)
-            using (WindowsIdentity identity = new WindowsIdentity(token.DangerousGetHandle()))
             {
-                return expectedUser.Equals(identity.User);
+                try
+                {
+                    using (WindowsIdentity identity = new WindowsIdentity(token.DangerousGetHandle()))
+                        return expectedUser.Equals(identity.User);
+                }
+                catch (System.Security.SecurityException) { return false; }
+                catch (ArgumentException) { return false; }
             }
         }
 
