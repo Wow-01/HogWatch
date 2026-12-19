@@ -15,6 +15,9 @@ namespace HogWatch
             bool passed = Check(results, "Windows memory counters", CheckMemory);
             passed &= Check(results, "Alert thresholds and privacy defaults", CheckAlerts);
             passed &= Check(results, "Process identity and group selection", CheckProcessSelection);
+            passed &= Check(results, "Full process list and title privacy", CheckProcessList);
+            passed &= Check(results, "Fullscreen vs maximized windows", CheckFullscreen);
+            passed &= Check(results, "Gentle and deep candidate policy (no trim)", CheckTrimPolicy);
             passed &= Check(results, "Deep-clean result decoding", CheckHelperStatus);
             passed &= Check(results, "Skin, locale, trend and layout", CheckPresentation);
             results.Add(passed ? "HOGWATCH_SELF_TEST_OK" : "HOGWATCH_SELF_TEST_FAILED");
@@ -88,10 +91,60 @@ namespace HogWatch
             return DetailFlyoutForm.GetGroupTargets(group) == null && selected.Count == 2;
         }
 
+        private static bool CheckProcessList()
+        {
+            foreach (bool byCommit in new bool[] { true, false })
+            {
+                List<ProcessGroupInfo> groups = MetricsSampler.GetTopProcessGroups(byCommit, 0);
+                if (groups.Count == 0) return false;
+                long last = long.MaxValue;
+                foreach (ProcessGroupInfo group in groups)
+                {
+                    long current = byCommit ? group.TotalPrivateBytes : group.TotalWorkingSetBytes;
+                    if (last < current || group.Children.Count != group.Count) return false;
+                    last = current;
+                    foreach (ProcessItemInfo item in group.Children)
+                    {
+                        if (!string.IsNullOrEmpty(item.WindowTitle) ||
+                            (group.IsProtected && item.Identity != null)) return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static bool CheckFullscreen()
+        {
+            Rectangle monitor = new Rectangle(0, 0, 1920, 1080);
+            Rectangle left = new Rectangle(-1920, -100, 1920, 1080);
+            return TaskbarWidgetForm.IsFullscreenContent(monitor, monitor) &&
+                TaskbarWidgetForm.IsFullscreenContent(left, left) &&
+                !TaskbarWidgetForm.IsFullscreenContent(monitor, left) &&
+                !TaskbarWidgetForm.IsFullscreenContent(monitor, new Rectangle(0, 0, 1920, 1032)) &&
+                !TaskbarWidgetForm.IsFullscreenContent(monitor, new Rectangle(-8, -8, 1936, 1096));
+        }
+
+        private static bool CheckTrimPolicy()
+        {
+            const long mb = 1024 * 1024;
+            return !MetricsSampler.IsLargeEnough(64 * mb - 1, false) &&
+                MetricsSampler.IsLargeEnough(64 * mb, false) &&
+                !MetricsSampler.IsLargeEnough(16 * mb - 1, true) &&
+                MetricsSampler.IsLargeEnough(16 * mb, true) &&
+                MetricsSampler.IsQuietEnough(0, 249999, 250, false) &&
+                !MetricsSampler.IsQuietEnough(0, 250000, 250, false) &&
+                MetricsSampler.IsQuietEnough(0, 250000, 250, true) &&
+                !MetricsSampler.IsQuietEnough(0, 1250000, 250, true) &&
+                !MetricsSampler.IsQuietEnough(2, 1, 250, true) &&
+                !MetricsSampler.IsQuietEnough(0, 0, 0, false);
+        }
+
         private static bool CheckHelperStatus()
         {
             TrimResult result = MetricsSampler.DecodeDeepCleanStatus(0x48574007);
-            return result.Status == CleanStatus.Completed && result.TrimmedCount == 7 &&
+            TrimResult both = MetricsSampler.DecodeDeepCleanStatus(0x4857c000);
+            return both.ClearedStandbyList && both.ClearedSystemCache && both.TrimmedCount == 0 &&
+                result.Status == CleanStatus.Completed && result.TrimmedCount == 7 &&
                 result.ClearedSystemCache && !result.ClearedStandbyList &&
                 MetricsSampler.DecodeDeepCleanStatus(0).Status == CleanStatus.Failed;
         }
@@ -129,7 +182,7 @@ namespace HogWatch
             Rectangle panelCompact = DetailFlyoutForm.CalculateAnchoredBounds(
                 new Rectangle(2260, -340, 80, 40), compact, 2);
             return left.Contains(panelLeft) && right.Contains(panelRight) && compact.Contains(panelCompact) &&
-                panelLeft.Width == 654 && panelRight.Width == 436;
+                panelLeft.Width == 654 && panelRight.Width == 436 && panelRight.Height == 768;
         }
     }
 }

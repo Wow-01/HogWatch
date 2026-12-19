@@ -189,7 +189,7 @@ namespace HogWatch
             {
                 hash = hash * 31 + char.ToUpperInvariant(processName[i]);
             }
-            int idx = Math.Abs(hash) % MonogramPalette.Length;
+            int idx = Math.Abs(hash % MonogramPalette.Length);
             return MonogramPalette[idx];
         }
 
